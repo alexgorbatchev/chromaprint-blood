@@ -1,0 +1,197 @@
+namespace chromaprint
+
+priv const CHROMA_BANDS: u64 = 12
+priv const IMAGE_COLUMNS: u64 = 13
+priv const IMAGE_ROWS: u64 = 17
+priv const SILENCE_WINDOW: u64 = 55
+
+/// Reusable stream processor for interleaved signed 16-bit PCM.
+pub struct Context {
+    algorithm: Algorithm
+    rate: u32
+    channels: u16
+    frame_sum: i64
+    frame_channels: u16
+    mono: Vec<i16>
+    resampler: Resampler
+    frame: Vec<i16>
+    frame_position: u64
+    until_fft: u64
+    real: Vec<f32>
+    imaginary: Vec<f32>
+    window: Vec<f64>
+    notes: Vec<u64>
+    chroma: Vec<f64>
+    chroma_rows: u64
+    image: Vec<f64>
+    image_rows: u64
+    raw: Vec<u32>
+    silence_threshold: i32
+    trim_silence: bool
+    silence: Vec<i32>
+    silence_count: u64
+    silence_sum: i32
+}
+
+pub fn Context.new(algorithm: Algorithm) -> Context {
+    let size = algorithm.frame_size()
+    let window = Vec.new<f64>()
+    let notes = Vec.filled(size / 2, 0u64)
+    for i in 0u64..size {
+        window.push((0.54 - 0.46 * (2.0 * PI * i.to_f64() / (size - 1).to_f64()).cos()) / 32767.0)
+    }
+    for i in 1u64..size / 2 {
+        let octave = (i.to_f64() * SAMPLE_RATE.to_f64() / size.to_f64() / 27.5).ln() / 2.0f64.ln()
+        notes[i] = (12.0 * (octave - octave.floor())).to_u64()
+    }
+    Context {
+        algorithm, rate: 0, channels: 0, frame_sum: 0, frame_channels: 0,
+        mono: Vec.new(), resampler: new_resampler(SAMPLE_RATE.to_u32()),
+        frame: Vec.filled(size, 0i16), frame_position: 0, until_fft: size,
+        real: Vec.filled(size, 0.0f32), imaginary: Vec.filled(size, 0.0f32),
+        window: move window, notes: move notes,
+        chroma: Vec.filled(5 * CHROMA_BANDS, 0.0f64), chroma_rows: 0,
+        image: Vec.filled(IMAGE_ROWS * IMAGE_COLUMNS, 0.0f64), image_rows: 0,
+        raw: Vec.new(), silence_threshold: 50, trim_silence: false,
+        silence: Vec.filled(SILENCE_WINDOW, 0i32), silence_count: 0, silence_sum: 0,
+    }
+}
+
+pub fn Context.algorithm(context: Context) -> Algorithm { context.algorithm }
+
+/// Returns zero before the first successful start.
+pub fn Context.input_sample_rate(context: Context) -> u32 { context.rate }
+
+/// Returns zero before the first successful start.
+pub fn Context.input_channels(context: Context) -> u16 { context.channels }
+
+pub fn Context.set_silence_threshold(mut context: Context, threshold: i32) fails { Error } {
+    if !(context.algorithm is .Test4) { fail Error.UnsupportedOption }
+    context.silence_threshold = threshold
+}
+
+pub fn Context.start(mut context: Context, sample_rate: u32, channels: u16) fails { Error } {
+    if sample_rate <= 1000 || sample_rate > 768000 || channels == 0 { fail Error.InvalidAudio }
+    context.rate = sample_rate
+    context.channels = channels
+    context.frame_sum = 0
+    context.frame_channels = 0
+    context.mono.clear()
+    context.resampler = new_resampler(sample_rate)
+    context.frame_position = 0
+    context.until_fft = context.algorithm.frame_size()
+    context.chroma_rows = 0
+    for i in 0u64..IMAGE_COLUMNS { context.image[i] = 0.0 }
+    context.image_rows = 0
+    context.raw.clear()
+    context.trim_silence = context.algorithm is .Test4
+    for i in 0u64..SILENCE_WINDOW { context.silence[i] = 0 }
+    context.silence_count = 0
+    context.silence_sum = 0
+}
+
+/// Chunk boundaries may fall inside an interleaved frame.
+pub fn Context.feed(mut context: Context, input: [i16]) fails { Error } {
+    if context.channels == 0 { fail Error.NotStarted }
+    for sample in input {
+        context.frame_sum += sample.to_i64()
+        context.frame_channels += 1
+        if context.frame_channels != context.channels { continue }
+        let mono = (context.frame_sum / context.channels.to_i64()).to_i16()
+        context.frame_sum = 0
+        context.frame_channels = 0
+        if context.rate.to_u64() == SAMPLE_RATE {
+            context.consume(mono)
+        } else {
+            context.mono.push(mono)
+            if context.mono.len() == AUDIO_BLOCK { context.flush_resampler() }
+        }
+    }
+}
+
+/// Flush buffered PCM. An incomplete interleaved frame is not fingerprinted.
+pub fn Context.finish(mut context: Context) fails { Error } {
+    if context.channels == 0 { fail Error.NotStarted }
+    context.flush_resampler()
+}
+
+pub fn Context.raw_fingerprint(context: Context) -> [u32] from { context } { context.raw[..] }
+
+pub fn Context.fingerprint(context: Context) -> str fails { Error } {
+    encode_base64(context.raw[..], context.algorithm.id())?
+}
+
+pub fn Context.fingerprint_hash(context: Context) -> u32 { simhash(context.raw[..]) }
+
+/// Remove accumulated items while preserving all streaming history.
+pub fn Context.clear(mut context: Context) { context.raw.clear() }
+
+priv fn Context.flush_resampler(mut context: Context) {
+    if context.mono.len() == 0 { return }
+    let converted = resample(mut context.resampler, context.mono[..])
+    context.mono = context.mono[converted.used..].to_vec()
+    for sample in converted.samples { context.consume(sample) }
+}
+
+priv fn Context.consume(mut context: Context, sample: i16) {
+    if context.trim_silence {
+        let signed = sample.to_i32()
+        let magnitude = if signed < 0 { -signed } else { signed }
+        let offset = context.silence_count % SILENCE_WINDOW
+        context.silence_sum += magnitude - context.silence[offset]
+        context.silence[offset] = magnitude
+        context.silence_count += 1
+        let count = if context.silence_count < SILENCE_WINDOW { context.silence_count } else { SILENCE_WINDOW }
+        if context.silence_sum / count.to_i32() <= context.silence_threshold { return }
+        context.trim_silence = false
+    }
+    let size = context.algorithm.frame_size()
+    context.frame[context.frame_position] = sample
+    context.frame_position = (context.frame_position + 1) % size
+    context.until_fft -= 1
+    if context.until_fft != 0 { return }
+    context.until_fft = context.algorithm.item_duration()
+    context.transform(size)
+}
+
+priv fn Context.transform(mut context: Context, size: u64) {
+    for i in 0u64..size {
+        context.real[i] = (context.frame[(context.frame_position + i) % size].to_f64() * context.window[i]).to_f32()
+        context.imaginary[i] = 0.0
+    }
+    audio.fft_radix2_inplace(mut context.real, mut context.imaginary, size)
+    let begin = (size.to_f64() * 28.0 / SAMPLE_RATE.to_f64()).round().to_u64()
+    let end = (size.to_f64() * 3520.0 / SAMPLE_RATE.to_f64()).round().to_u64()
+    let row = context.chroma_rows % 5 * CHROMA_BANDS
+    for band in 0u64..CHROMA_BANDS { context.chroma[row + band] = 0.0 }
+    for i in begin..end {
+        let real = context.real[i].to_f64()
+        let imaginary = context.imaginary[i].to_f64()
+        context.chroma[row + context.notes[i]] += real * real + imaginary * imaginary
+    }
+    context.chroma_rows += 1
+    if context.chroma_rows >= 5 { context.classify_frame() }
+}
+
+priv fn Context.classify_frame(mut context: Context) {
+    let filtered = Vec.filled(CHROMA_BANDS, 0.0f64)
+    let weights = [0.25f64, 0.75, 1.0, 0.75, 0.25]
+    for i in 0u64..5u64 {
+        let row = (context.chroma_rows + i) % 5 * CHROMA_BANDS
+        for band in 0u64..CHROMA_BANDS { filtered[band] += weights[i] * context.chroma[row + band] }
+    }
+    let power = 0.0f64
+    for value in filtered { power += value * value }
+    let norm = power.sqrt()
+    let previous = context.image_rows % IMAGE_ROWS * IMAGE_COLUMNS
+    context.image_rows += 1
+    let current = context.image_rows % IMAGE_ROWS * IMAGE_COLUMNS
+    let sum = 0.0f64
+    for band in 0u64..CHROMA_BANDS {
+        if norm >= 0.01 { sum += filtered[band] / norm }
+        context.image[current + band + 1] = sum + context.image[previous + band + 1]
+    }
+    if context.image_rows >= 16 {
+        context.raw.push(classify(context.image[..], context.image_rows - 16, context.algorithm))
+    }
+}

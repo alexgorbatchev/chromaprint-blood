@@ -1,0 +1,93 @@
+namespace chromaprint
+
+@derive(Copy)
+priv struct Classifier {
+    kind: u64
+    y: u64
+    height: u64
+    width: u64
+    thresholds: [f64; 3]
+}
+
+priv fn area(image: [f64], x1: u64, y1: u64, x2: u64, y2: u64) -> f64 {
+    let row1 = x1 % IMAGE_ROWS * IMAGE_COLUMNS
+    let row2 = x2 % IMAGE_ROWS * IMAGE_COLUMNS
+    image[row2 + y2] - image[row2 + y1] - image[row1 + y2] + image[row1 + y1]
+}
+
+priv fn response(image: [f64], x: u64, classifier: Classifier) -> f64 {
+    let y = classifier.y
+    let h = classifier.height
+    let w = classifier.width
+    let (a, b) = match classifier.kind {
+        0 => (area(image, x, y, x + w, y + h), 0.0f64),
+        1 => (area(image, x, y + h / 2, x + w, y + h), area(image, x, y, x + w, y + h / 2)),
+        2 => (area(image, x + w / 2, y, x + w, y + h), area(image, x, y, x + w / 2, y + h)),
+        3 => (
+            area(image, x, y + h / 2, x + w / 2, y + h) + area(image, x + w / 2, y, x + w, y + h / 2),
+            area(image, x, y, x + w / 2, y + h / 2) + area(image, x + w / 2, y + h / 2, x + w, y + h),
+        ),
+        4 => (
+            area(image, x, y + h / 3, x + w, y + 2 * (h / 3)),
+            area(image, x, y, x + w, y + h / 3) + area(image, x, y + 2 * (h / 3), x + w, y + h),
+        ),
+        _ => (
+            area(image, x + w / 3, y, x + 2 * (w / 3), y + h),
+            area(image, x, y, x + w / 3, y + h) + area(image, x + 2 * (w / 3), y, x + w, y + h),
+        ),
+    }
+    ((1.0 + a) / (1.0 + b)).ln()
+}
+
+priv fn classify(image: [f64], x: u64, algorithm: Algorithm) -> u32 {
+    let table = if algorithm is .Test1 { TEST1 } else { TEST2 }
+    let gray = [0u32, 1, 3, 2]
+    let raw = 0u32
+    for classifier in table {
+        let value = response(image, x, classifier)
+        let quantized = 0u64
+        for threshold in classifier.thresholds {
+            if value >= threshold { quantized += 1 }
+        }
+        raw = (raw << 2u32) | gray[quantized]
+    }
+    raw
+}
+
+priv const TEST1: [Classifier; 16] = [
+    Classifier { kind: 0, y: 0, height: 3, width: 15, thresholds: [2.10543, 2.45354, 2.69414] },
+    Classifier { kind: 1, y: 0, height: 4, width: 14, thresholds: [-0.345922, 0.0463746, 0.446251] },
+    Classifier { kind: 1, y: 4, height: 4, width: 11, thresholds: [-0.392132, 0.0291077, 0.443391] },
+    Classifier { kind: 3, y: 0, height: 4, width: 14, thresholds: [-0.192851, 0.00583535, 0.204053] },
+    Classifier { kind: 2, y: 8, height: 2, width: 4, thresholds: [-0.0771619, -0.00991999, 0.0575406] },
+    Classifier { kind: 5, y: 6, height: 2, width: 15, thresholds: [-0.710437, -0.518954, -0.330402] },
+    Classifier { kind: 1, y: 9, height: 2, width: 16, thresholds: [-0.353724, -0.0189719, 0.289768] },
+    Classifier { kind: 3, y: 4, height: 2, width: 10, thresholds: [-0.128418, -0.0285697, 0.0591791] },
+    Classifier { kind: 3, y: 9, height: 2, width: 16, thresholds: [-0.139052, -0.0228468, 0.0879723] },
+    Classifier { kind: 2, y: 1, height: 3, width: 6, thresholds: [-0.133562, 0.00669205, 0.155012] },
+    Classifier { kind: 3, y: 3, height: 6, width: 2, thresholds: [-0.0267, 0.00804829, 0.0459773] },
+    Classifier { kind: 2, y: 8, height: 1, width: 10, thresholds: [-0.0972417, 0.0152227, 0.129003] },
+    Classifier { kind: 3, y: 4, height: 4, width: 14, thresholds: [-0.141434, 0.00374515, 0.149935] },
+    Classifier { kind: 5, y: 4, height: 2, width: 15, thresholds: [-0.64035, -0.466999, -0.285493] },
+    Classifier { kind: 5, y: 9, height: 2, width: 3, thresholds: [-0.322792, -0.254258, -0.174278] },
+    Classifier { kind: 2, y: 1, height: 8, width: 4, thresholds: [-0.0741375, -0.00590933, 0.0600357] },
+]
+
+priv const TEST2: [Classifier; 16] = [
+    Classifier { kind: 0, y: 4, height: 3, width: 15, thresholds: [1.98215, 2.35817, 2.63523] },
+    Classifier { kind: 4, y: 4, height: 6, width: 15, thresholds: [-1.03809, -0.651211, -0.282167] },
+    Classifier { kind: 1, y: 0, height: 4, width: 16, thresholds: [-0.298702, 0.119262, 0.558497] },
+    Classifier { kind: 3, y: 8, height: 2, width: 12, thresholds: [-0.105439, 0.0153946, 0.135898] },
+    Classifier { kind: 3, y: 4, height: 4, width: 8, thresholds: [-0.142891, 0.0258736, 0.200632] },
+    Classifier { kind: 4, y: 0, height: 3, width: 5, thresholds: [-0.826319, -0.590612, -0.368214] },
+    Classifier { kind: 1, y: 2, height: 2, width: 9, thresholds: [-0.557409, -0.233035, 0.0534525] },
+    Classifier { kind: 2, y: 7, height: 3, width: 4, thresholds: [-0.0646826, 0.00620476, 0.0784847] },
+    Classifier { kind: 2, y: 6, height: 2, width: 16, thresholds: [-0.192387, -0.029699, 0.215855] },
+    Classifier { kind: 2, y: 1, height: 3, width: 2, thresholds: [-0.0397818, -0.00568076, 0.0292026] },
+    Classifier { kind: 5, y: 10, height: 1, width: 15, thresholds: [-0.53823, -0.369934, -0.190235] },
+    Classifier { kind: 3, y: 6, height: 2, width: 10, thresholds: [-0.124877, 0.0296483, 0.139239] },
+    Classifier { kind: 2, y: 1, height: 1, width: 14, thresholds: [-0.101475, 0.0225617, 0.231971] },
+    Classifier { kind: 3, y: 5, height: 6, width: 4, thresholds: [-0.0799915, -0.00729616, 0.063262] },
+    Classifier { kind: 1, y: 9, height: 2, width: 12, thresholds: [-0.272556, 0.019424, 0.302559] },
+    Classifier { kind: 3, y: 4, height: 2, width: 14, thresholds: [-0.164292, -0.0321188, 0.0846339] },
+]

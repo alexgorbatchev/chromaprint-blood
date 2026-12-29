@@ -1,0 +1,155 @@
+namespace chromaprint
+
+@derive(Copy)
+pub struct Header {
+    pub algorithm: u8
+    pub size: u64
+}
+
+pub struct Fingerprint {
+    pub algorithm: u8
+    pub raw: Vec<u32>
+}
+
+priv struct BitWriter {
+    bytes: Vec<u8>
+    carry: u32
+    bits: u32
+}
+
+priv fn BitWriter.new() -> BitWriter {
+    BitWriter { bytes: Vec.new(), carry: 0, bits: 0 }
+}
+
+priv fn BitWriter.push(mut writer: BitWriter, value: u32, width: u32) {
+    writer.carry |= value << writer.bits
+    writer.bits += width
+    if writer.bits >= 8 {
+        writer.bytes.push((writer.carry & 255u32).to_u8())
+        writer.carry >>= 8u32
+        writer.bits -= 8
+    }
+}
+
+priv fn BitWriter.flush(mut writer: BitWriter) {
+    if writer.bits != 0 { writer.bytes.push(writer.carry.to_u8()) }
+}
+
+/// The wire format preserves the full algorithm byte, including unknown IDs.
+pub fn encode(raw: [u32], algorithm: u8) -> Vec<u8> fails { Error } {
+    if raw.len() > 0xffffff { fail Error.FingerprintTooLong }
+    let size = raw.len()
+    let normal = BitWriter.new()
+    let exceptional = BitWriter.new()
+    let previous = 0u32
+    for item in raw {
+        let change = item ^ previous
+        let last = 0u32
+        for bit in 1u32..33u32 {
+            if ((change >> (bit - 1)) & 1u32) == 0 { continue }
+            let delta = bit - last
+            normal.push(if delta < 7 { delta } else { 7 }, 3)
+            if delta >= 7 { exceptional.push(delta - 7, 5) }
+            last = bit
+        }
+        normal.push(0, 3)
+        previous = item
+    }
+    normal.flush()
+    exceptional.flush()
+    let bytes = Vec.new<u8>()
+    bytes.push(algorithm)
+    for shift in [16u64, 8u64, 0u64] { bytes.push(((size >> shift) & 255u64).to_u8()) }
+    for byte in normal.bytes { bytes.push(byte) }
+    for byte in exceptional.bytes { bytes.push(byte) }
+    move bytes
+}
+
+pub fn decode_header(input: [u8]) -> Header fails { Error } {
+    if input.len() < 4 { fail Error.InvalidFingerprint }
+    Header {
+        algorithm: input[0],
+        size: (input[1].to_u64() << 16u64) | (input[2].to_u64() << 8u64) | input[3].to_u64(),
+    }
+}
+
+priv fn unpack(input: [u8], bit: u64, width: u32) -> u32 fails { Error } {
+    let at = bit / 8
+    let shift = (bit % 8).to_u32()
+    if at >= input.len() { fail Error.InvalidFingerprint }
+    let word = input[at].to_u32()
+    if shift + width > 8 {
+        if at + 1 >= input.len() { fail Error.InvalidFingerprint }
+        word |= input[at + 1].to_u32() << 8u32
+    }
+    (word >> shift) & ((1u32 << width) - 1)
+}
+
+pub fn decode(input: [u8]) -> Fingerprint fails { Error } {
+    let header = decode_header(input)?
+    let payload = input[4..]
+    // The advertised length needs at least one terminator per item.
+    if header.size > payload.len() * 8 / 3 { fail Error.InvalidFingerprint }
+    let normal_bits = 0u64
+    let entries = 0u64
+    while entries < header.size {
+        if unpack(payload, normal_bits, 3)? == 0 { entries += 1 }
+        normal_bits += 3
+    }
+    let exceptions = payload[(normal_bits + 7) / 8..]
+    let exceptional_bit = 0u64
+    let raw = Vec.new<u32>()
+    let value = 0u32
+    let bit = 0u32
+    let normal_bit = 0u64
+    while normal_bit < normal_bits {
+        let delta = unpack(payload, normal_bit, 3)?
+        normal_bit += 3
+        if delta == 0 {
+            raw.push(value)
+            bit = 0
+            continue
+        }
+        if delta == 7 {
+            delta += unpack(exceptions, exceptional_bit, 5)?
+            exceptional_bit += 5
+        }
+        bit += delta
+        if bit > 32 { fail Error.InvalidFingerprint }
+        value ^= 1u32 << (bit - 1)
+    }
+    Fingerprint { algorithm: header.algorithm, raw: move raw }
+}
+
+pub fn encode_base64(raw: [u32], algorithm: u8) -> str fails { Error } {
+    let bytes = encode(raw, algorithm)?
+    let result = ""
+    std.enc.push_base64(mut result, bytes[..], bytes.len(), .UrlNoPad)
+    move result
+}
+
+priv fn base64_bytes(encoded: str) -> Vec<u8> fails { Error } {
+    try { std.enc.base64_decode_vec(std.bytes.of_str(encoded)[..], .UrlNoPad)? } catch {
+        _ => fail Error.InvalidFingerprint,
+    }
+}
+
+pub fn decode_header_base64(encoded: str) -> Header fails { Error } {
+    // A header occupies the first 32 of the first six sextets.
+    let source = std.bytes.of_str(encoded)
+    if source.len() < 6 { fail Error.InvalidFingerprint }
+    let alphabet = std.bytes.of_str("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+    let word = 0u64
+    for index in 0u64..6u64 {
+        let digit = 0u64
+        while digit < 64 && source[index] != alphabet[digit] { digit += 1 }
+        if digit == 64 { fail Error.InvalidFingerprint }
+        word = (word << 6u64) | digit
+    }
+    Header { algorithm: (word >> 28u64).to_u8(), size: (word >> 4u64) & 0xffffffu64 }
+}
+
+pub fn decode_base64(encoded: str) -> Fingerprint fails { Error } {
+    let bytes = base64_bytes(encoded)?
+    decode(bytes[..])?
+}

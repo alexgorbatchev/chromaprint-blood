@@ -1,0 +1,171 @@
+namespace chromaprint
+
+@derive(Copy)
+pub struct Segment {
+    pub pos1: u64
+    pub pos2: u64
+    pub duration: u64
+    pub score: f64
+    pub left_score: f64
+    pub right_score: f64
+}
+
+pub fn Segment.public_score(segment: Segment) -> u64 {
+    (segment.score * 100.0 + 0.5).to_u64()
+}
+
+pub fn Segment.similarity_percent(segment: Segment) -> f64 {
+    ((1.0 - segment.score / 32.0) * 100.0).max(0.0).min(100.0)
+}
+
+@derive(Copy)
+pub struct Matcher {
+    algorithm: Algorithm
+    threshold: f64
+}
+
+pub fn Matcher.new(algorithm: Algorithm) -> Matcher {
+    Matcher { algorithm, threshold: 10.0 }
+}
+
+pub fn Matcher.match_threshold(matcher: Matcher) -> f64 { matcher.threshold }
+
+pub fn Matcher.set_match_threshold(mut matcher: Matcher, threshold: f64) fails { Error } {
+    if !(threshold >= 0.0 && threshold <= 32.0) { fail Error.InvalidThreshold }
+    matcher.threshold = threshold
+}
+
+pub fn Matcher.hash_time(matcher: Matcher, index: u64) -> f64 {
+    index.to_f64() * matcher.algorithm.item_duration_seconds()
+}
+
+pub fn Matcher.hash_duration(matcher: Matcher, index: u64) -> f64 {
+    matcher.hash_time(index) + matcher.algorithm.delay_seconds()
+}
+
+priv const MATCH_HASH: u32 = 0xfff00000
+priv const MATCH_SECOND: u32 = 0x80000
+priv const MATCH_OFFSET: u32 = 0x7ffff
+
+/// Find the strongest alignment by voting on shared 12-bit hash prefixes.
+priv fn align(first: [u32], second: [u32]) -> Option<u64> {
+    let offsets = Vec.new<u32>()
+    for i in 0u64..first.len() { offsets.push((first[i] & MATCH_HASH) | i.to_u32()) }
+    for i in 0u64..second.len() { offsets.push((second[i] & MATCH_HASH) | MATCH_SECOND | i.to_u32()) }
+    offsets.sort()
+    let histogram = Vec.filled(first.len() + second.len(), 0u32)
+    let start = 0u64
+    while start < offsets.len() {
+        let hash = offsets[start] & MATCH_HASH
+        let split = start
+        while split < offsets.len() && offsets[split] & (MATCH_HASH | MATCH_SECOND) == hash {
+            split += 1
+        }
+        let end = split
+        while end < offsets.len() && offsets[end] & MATCH_HASH == hash { end += 1 }
+        for left in start..split {
+            let bias = (offsets[left] & MATCH_OFFSET).to_u64() + second.len()
+            for right in split..end {
+                histogram[bias - (offsets[right] & MATCH_OFFSET).to_u64()] += 1
+            }
+        }
+        start = end
+    }
+    let best = 0u64
+    let votes = 1u32
+    for i in 0u64..histogram.len() {
+        // The Go matcher breaks ties in favor of the greater offset.
+        if histogram[i] >= votes && histogram[i] > 1 {
+            best = i
+            votes = histogram[i]
+        }
+    }
+    if votes > 1 { .Some(best) } else { .None }
+}
+
+priv fn reflect(index: i64, length: u64) -> u64 {
+    let period = 2 * length.to_i64()
+    let position = ((index % period + period) % period).to_u64()
+    if position < length { position } else { 2 * length - position - 1 }
+}
+
+priv fn smooth(input: [f64], width: i64) -> Vec<f64> {
+    let half = width / 2
+    let sum = 0.0f64
+    for offset in 0i64..width { sum += input[reflect(offset - half, input.len())] }
+    let output = Vec.new<f64>()
+    for i in 0u64..input.len() {
+        output.push(sum / width.to_f64())
+        sum += input[reflect(i.to_i64() + width - half, input.len())]
+            - input[reflect(i.to_i64() - half, input.len())]
+    }
+    move output
+}
+
+priv fn append_segment(mut segments: Vec<Segment>, next: Segment) {
+    if segments.len() > 0 {
+        let index = segments.len() - 1
+        let previous = segments[index]
+        if previous.pos1 + previous.duration == next.pos1
+            && previous.pos2 + previous.duration == next.pos2
+            && (previous.score - next.score).abs() < 0.7 {
+            let duration = previous.duration + next.duration
+            let score = (previous.score * previous.duration.to_f64() + next.score * next.duration.to_f64())
+                / duration.to_f64()
+            segments[index] = Segment { pos1: previous.pos1, pos2: previous.pos2, duration, score,
+                left_score: previous.score, right_score: next.score }
+            return
+        }
+    }
+    segments.push(next)
+}
+
+/// Compare mean bit error within segments along the strongest alignment.
+pub fn Matcher.match_fingerprints(matcher: Matcher, first: [u32], second: [u32]) -> Vec<Segment> fails { Error } {
+    if first.len() >= 524286 || second.len() >= 524286 { fail Error.FingerprintTooLong }
+    let result = Vec.new<Segment>()
+    if first.len() == 0 || second.len() == 0 { return move result }
+    let alignment = align(first, second)
+    if alignment is .Some(position) {
+        let pos1 = if position > second.len() { position - second.len() } else { 0u64 }
+        let pos2 = if position < second.len() { second.len() - position } else { 0u64 }
+        let length1 = first.len() - pos1
+        let length2 = second.len() - pos2
+        let length = if length1 < length2 { length1 } else { length2 }
+        let errors = Vec.new<f64>()
+        for i in 0u64..length { errors.push(hamming_distance(first[pos1 + i], second[pos2 + i]).to_f64()) }
+        // Three box passes approximate a Gaussian with sigma 8.
+        let narrow1 = smooth(errors[..], 15)
+        let narrow2 = smooth(narrow1[..], 15)
+        let smoothed = smooth(narrow2[..], 17)
+        let gradient = Vec.filled(length, 0.0f64)
+        gradient[0] = (smoothed[1] - smoothed[0]).abs()
+        for i in 1u64..length - 1 {
+            gradient[i] = ((smoothed[i + 1] - smoothed[i - 1]) / 2.0).abs()
+        }
+        gradient[length - 1] = (smoothed[length - 1] - smoothed[length - 2]).abs()
+        let peaks = Vec.new<u64>()
+        let previous = 0u64
+        for i in 1u64..length - 1 {
+            if gradient[i] > 0.15 && gradient[i] >= gradient[i - 1] && gradient[i] >= gradient[i + 1]
+                && (previous == 0 || previous + 1 < i) {
+                peaks.push(i)
+                previous = i
+            }
+        }
+        peaks.push(length)
+        let begin = 0u64
+        for end in peaks {
+            let score = 0.0f64
+            for i in begin..end { score += errors[i] }
+            let duration = end - begin
+            score /= duration.to_f64()
+            if score < matcher.threshold {
+                append_segment(mut result, Segment { pos1: pos1 + begin, pos2: pos2 + begin,
+                    duration, score, left_score: score, right_score: score })
+            }
+            begin = end
+        }
+    }
+    move result
+}

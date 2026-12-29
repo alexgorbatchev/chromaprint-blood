@@ -1,0 +1,129 @@
+namespace chromaprint
+
+priv fn triangle(phase: i64) -> i64 {
+    let centered = phase % 4096 - 2048
+    (if centered < 0 { -centered } else { centered }) - 1024
+}
+
+priv fn synthetic(rate: u32, channels: u16, seconds: u64, silence: bool) -> Vec<i16> {
+    let output = Vec.new<i16>()
+    let rate_i = rate.to_i64()
+    for i in 0i64..rate_i * seconds.to_i64() {
+        let block = i * 7 / rate_i
+        let one = triangle(i * (43 + block * 17 % 131) * 11025 / rate_i)
+        let two = triangle(i * (89 + block * 23 % 149) * 11025 / rate_i)
+        for ch in 0i64..channels.to_i64() {
+            let sample = if silence && i < rate_i / 2 { 0 } else { one * (8 + ch) + two * (5 - ch) }
+            output.push(sample.to_i16())
+        }
+    }
+    move output
+}
+
+priv fn compare_fixture(algorithm: Algorithm, rate: u32, channels: u16, seconds: u64, silence: bool,
+    size: u64, golden: str) fails { Error } {
+    let ctx = Context.new(algorithm)
+    let samples = synthetic(rate, channels, seconds, silence)
+    ctx.start(rate, channels)?
+    assert ctx.algorithm().id() == algorithm.id()
+    assert ctx.input_sample_rate() == rate && ctx.input_channels() == channels
+    let start = 0u64
+    while start < samples.len() {
+        let end = start + 7919
+        if end > samples.len() { end = samples.len() }
+        ctx.feed(samples[start..end])?
+        start = end
+    }
+    ctx.finish()?
+    assert ctx.raw_fingerprint().len() == size
+    assert ctx.fingerprint()? == golden
+    let raw = decode_base64(golden)?
+    assert raw.algorithm == algorithm.id()
+    for i in 0u64..size { assert ctx.raw_fingerprint()[i] == raw.raw[i] }
+    assert ctx.fingerprint_hash() == simhash(raw.raw[..])
+}
+
+test "native fingerprints for all five presets" {
+    compare_fixture(.Test1, 11025, 1, 9, false, 51, GOLDEN_TEST1)?
+    compare_fixture(.Test2, 11025, 1, 9, false, 51, GOLDEN_TEST2)?
+    compare_fixture(.Test3, 11025, 1, 9, false, 5, GOLDEN_TEST3)?
+    compare_fixture(.Test4, 11025, 1, 9, false, 51, GOLDEN_TEST4)?
+    compare_fixture(.Test5, 11025, 1, 9, false, 76, GOLDEN_TEST5)?
+    assert (Algorithm.Test3).item_duration() == 4096
+    assert (Algorithm.Test3).delay() == 77824
+    assert (Algorithm.Test5).delay() == 20480
+    assert DEFAULT_ALGORITHM.sample_rate() == 11025
+}
+
+test "native fingerprints for stereo downsampling and low-rate upsampling" {
+    compare_fixture(.Test2, 44100, 2, 7, false, 35, GOLDEN_DOWNSAMPLE)?
+    compare_fixture(.Test2, 8000, 1, 7, false, 27, GOLDEN_UPSAMPLE)?
+}
+
+test "native Test4 silence trimming" {
+    compare_fixture(.Test4, 11025, 1, 5, true, 15, GOLDEN_SILENCE)?
+}
+
+test "start validates parameters and resets history while clear keeps it" {
+    let ctx = Context.new(.Test2)
+    let unstarted = try { ctx.feed([0i16][..])?; false } catch {
+        Error.NotStarted => true,
+        error => fail error,
+    }
+    assert unstarted
+    let bad_start = try { ctx.start(1000, 1)?; false } catch {
+        Error.InvalidAudio => true,
+        error => fail error,
+    }
+    assert bad_start
+    let invalid_option = try { ctx.set_silence_threshold(5)?; false } catch {
+        Error.UnsupportedOption => true,
+        error => fail error,
+    }
+    assert invalid_option
+    let samples = synthetic(11025, 1, 9, false)
+    ctx.start(11025, 1)?
+    ctx.feed(samples[..50000])?
+    let first_count = ctx.raw_fingerprint().len()
+    assert first_count > 0
+    ctx.clear()
+    assert ctx.raw_fingerprint().len() == 0
+    ctx.feed(samples[50000..])?
+    ctx.finish()?
+    let expected = decode_base64(GOLDEN_TEST2)?
+    assert ctx.raw_fingerprint().len() == expected.raw.len() - first_count
+    for i in 0u64..ctx.raw_fingerprint().len() {
+        assert ctx.raw_fingerprint()[i] == expected.raw[i + first_count]
+    }
+    ctx.start(11025, 1)?
+    ctx.feed(samples[..])?
+    ctx.finish()?
+    assert ctx.fingerprint()? == GOLDEN_TEST2
+}
+
+test "stereo chunks carry partial frames and leave an incomplete final frame unscored" {
+    let whole = Context.new(.Test2)
+    let fragmented = Context.new(.Test2)
+    let samples = synthetic(11025, 2, 5, false)
+    whole.start(11025, 2)?
+    fragmented.start(11025, 2)?
+    whole.feed(samples[..])?
+    fragmented.feed(samples[..1])?
+    fragmented.feed(samples[1..23])?
+    fragmented.feed(samples[23..])?
+    fragmented.feed([32767i16][..])?
+    whole.finish()?
+    fragmented.finish()?
+    assert whole.raw_fingerprint().len() > 0
+    assert whole.fingerprint()? == fragmented.fingerprint()?
+}
+
+// Generated from libchromaprint 1.6.2 and independently matched by gochromaprint.
+priv const GOLDEN_TEST1: str = "AAAAM0kuK5ESBUmY6RiZpEJ2PkiU70hL8USiJ1A87Xh2Rpj0Q1oIPlWER3FyJIp9RMojY_7AvQKZh0hyrkGYYMmzbAyuRISSJcplNFiiR4zxsgeZHIpeGVtUMMwp6EevJnCjpEdEPmTRLXkwSkfy5OCXNMGtQJ2ON88RimkOSQwlCcmdJkFFHeQO9R74NFMCxjuS7EZIvQAggRAOUEgAIwgRgCBQRABBCEHAGCYQME5YAKkwwAHFDBCQAQ"
+priv const GOLDEN_TEST2: str = "AQAAM0oUhUwSJhGsFON1nFnwJHNQH350Y-KPhwFlDz_i5CE05kaYZ8MjC1f84Av-BFn0HUw-JYmgX9EMh6TxLBG050ifKUTzDi9DNGvQg84NTxGSXMiToYqzEc3HxniTKGFx53jRPUKyyB_i72iao1myfcifJtCP9MMjYnKaHk2yD_G1HJLWbB4AQxhSggBEABAAOQKAEIAZQIAgCEkLrAQAQCaJAIwIoYhywBgA"
+priv const GOLDEN_TEST3: str = "AgAABctGLRkzlJkeTImYL3iq4AIAqAQ"
+priv const GOLDEN_TEST4: str = "AwAAM0oUhUwSJhGsFON1nFnwJHNQH350Y-KPhwFlDz_i5CE05kaYZ8MjC1f84Av-BFn0HUw-JYmgX9EMh6TxLBG050ifKUTzDi9DNGvQg84NTxGSXMiToYqzEc3HxniTKGFx53jRPUKyyB_i72iao1myfcifJtCP9MMjYnKaHk2yD_G1HJLWbB4AQxhSggBEABAAOQKAEIAZQIAgCEkLrAQAQCaJAIwIoYhywBgA"
+priv const GOLDEN_TEST5: str = "BAAATFLSKJTCJKgbB7dCwmQaYy-eZYuCSeLRPEfeID2PR0TTH_0z_MeURzP6_PhxHpmiQGFyIy_8PELNo9kWHU9OLEuTCxeLaDx0U0mOT8GWD4-yHAeTUkc_4c-wPcWpB8m65Gh4BXdU_CK2F0vz44qhKx-ctBrwOsOjCl_wvMSPaP-hH6_gHPmDilESNEnkHA_zBPuR8DNyPJHhOzgxZkkIJvmMJHqOXBMH73h-XFlu9EHzTAAigACOMoCEIMhAQAgAClrgFAACEGgAAwISgBRiEhhiDCIOMCUIAQ4ihIQRhHhhvUOCCAYUowg5aZQjACEBCA"
+priv const GOLDEN_DOWNSAMPLE: str = "AQAAI0oUhYzCJIKVGteM0cxQJ3lwB80TpTNm7ngIqtmGD3FyJJNyNE-DR5SCO8elFP_BzEqQJdGnJBF0RTPSnEYcJoH2I30yhWjeBTeLZkWP56Cm6FAuPBmqRxnRqGMjAEoQQAQRhRwCwAAGpBDGIGgNMJYC"
+priv const GOLDEN_UPSAMPLE: str = "AQAAG0oUhUwSJhGsFON1nFnwJHNQH350Y-KPhwFlDz_i5CE05kaYZ8MjC1f84Av-BFn0HUw-JYmgX9EMh6TxLBG050ifKUTzDi9DAEMYUoIARAAQADkCgBCAGUCAIAhJ"
+priv const GOLDEN_SILENCE: str = "AwAADxKVaFsUCfXhRzcm_ngYUPbwI04eQmNuhHk2PLKCKz6-4E-QRd8BJQhABAABkCMACAEY"

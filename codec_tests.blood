@@ -1,0 +1,70 @@
+namespace chromaprint
+
+priv const CODEC_GOLDEN: str = "_wAABfiBJEmUJEmSJEmSJEmQJEmSJEmSJEmSJEkCQAI"
+
+test "wire codec matches native deltas and preserves unknown algorithm IDs" {
+    let raw = [0u32, 0x80000040, 0x80000040, 0xffffffff, 0]
+    assert encode_base64(raw[..], 255)? == CODEC_GOLDEN
+    let bytes = encode(raw[..], 255)?
+    let header = decode_header(bytes[..])?
+    assert header.algorithm == 255 && header.size == 5
+    let result = decode(bytes[..])?
+    let readable = decode_base64(CODEC_GOLDEN)?
+    for i in 0u64..5u64 {
+        assert result.raw[i] == raw[i]
+        assert readable.raw[i] == raw[i]
+    }
+    let prefix = decode_header_base64("_wAABf!!!")?
+    assert prefix.algorithm == 255 && prefix.size == 5
+    let empty = Vec.new<u32>()
+    assert encode_base64(empty[..], 1)? == "AQAAAA"
+    assert decode_base64("AQAAAA")?.raw.len() == 0
+}
+
+test "wire codec rejects truncated data, out of range deltas and malformed base64" {
+    let invalid = [
+        [1u8, 0, 0, 1, 7, 31],
+        [1u8, 255, 255, 255, 0, 0],
+    ]
+    for input in invalid {
+        let refused = try { decode(input[..])?; false } catch {
+            Error.InvalidFingerprint => true,
+            error => fail error,
+        }
+        assert refused
+    }
+    let bytes = encode([0x80000040u32][..], 1)?
+    for i in 0u64..bytes.len() {
+        let refused = try { decode(bytes[..i])?; false } catch {
+            Error.InvalidFingerprint => true,
+            error => fail error,
+        }
+        assert refused
+    }
+    let bad_text = try { decode_base64("_wAABf!!!")?; false } catch {
+        Error.InvalidFingerprint => true,
+        error => fail error,
+    }
+    assert bad_text
+    let bad_prefix = try { decode_header_base64("_w!ABf")?; false } catch {
+        Error.InvalidFingerprint => true,
+        error => fail error,
+    }
+    assert bad_prefix
+    let bad_algorithm = try { Algorithm.from_id(255)?; false } catch {
+        Error.InvalidFingerprint => true,
+        error => fail error,
+    }
+    assert bad_algorithm
+    for id in 0u8..5u8 {
+        let algorithm = Algorithm.from_id(id)?
+        assert algorithm.id() == id
+    }
+}
+
+test "bit distance and majority hash count the high bit and break ties toward zero" {
+    assert hamming_distance(0x80000000, 0x7fffffff) == 32
+    assert hamming_distance(1, 1) == 0
+    assert simhash([0x80000001u32, 3, 0x80000002][..]) == 0x80000003
+    assert simhash([0xffffffffu32, 0][..]) == 0
+}

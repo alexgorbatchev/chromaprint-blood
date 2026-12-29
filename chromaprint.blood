@@ -1,0 +1,96 @@
+namespace chromaprint
+
+@derive(Copy)
+pub enum Error {
+    NotStarted
+    InvalidAudio
+    InvalidFingerprint
+    FingerprintTooLong
+    InvalidThreshold
+    UnsupportedOption
+}
+
+@derive(Copy)
+pub enum Algorithm {
+    Test1
+    Test2
+    Test3
+    Test4
+    Test5
+}
+
+pub const DEFAULT_ALGORITHM: Algorithm = .Test2
+pub const SAMPLE_RATE: u64 = 11025
+
+pub fn Algorithm.id(algorithm: Algorithm) -> u8 {
+    match algorithm {
+        .Test1 => 0,
+        .Test2 => 1,
+        .Test3 => 2,
+        .Test4 => 3,
+        .Test5 => 4,
+    }
+}
+
+pub fn Algorithm.from_id(id: u8) -> Algorithm fails { Error } {
+    match id {
+        0 => .Test1,
+        1 => .Test2,
+        2 => .Test3,
+        3 => .Test4,
+        4 => .Test5,
+        _ => fail Error.InvalidFingerprint,
+    }
+}
+
+pub fn Algorithm.sample_rate(algorithm: Algorithm) -> u64 {
+    SAMPLE_RATE
+}
+
+pub fn Algorithm.frame_size(algorithm: Algorithm) -> u64 {
+    if algorithm is .Test5 { 2048 } else { 4096 }
+}
+
+pub fn Algorithm.item_duration(algorithm: Algorithm) -> u64 {
+    match algorithm {
+        .Test3 => 4096,
+        .Test5 => 1024,
+        _ => 1365,
+    }
+}
+
+pub fn Algorithm.delay(algorithm: Algorithm) -> u64 {
+    18 * algorithm.item_duration() + algorithm.frame_size()
+}
+
+pub fn Algorithm.item_duration_seconds(algorithm: Algorithm) -> f64 {
+    algorithm.item_duration().to_f64() / SAMPLE_RATE.to_f64()
+}
+
+pub fn Algorithm.delay_seconds(algorithm: Algorithm) -> f64 {
+    algorithm.delay().to_f64() / SAMPLE_RATE.to_f64()
+}
+
+pub fn hamming_distance(a: u32, b: u32) -> u32 {
+    let bits = a ^ b
+    let count = 0u32
+    while bits != 0 {
+        bits &= bits - 1
+        count += 1
+    }
+    count
+}
+
+pub fn simhash(raw: [u32]) -> u32 {
+    let counts = Vec.filled(32, 0u64)
+    for value in raw {
+        for bit in 0u64..32u64 {
+            counts[bit] += ((value >> bit.to_u32()) & 1u32).to_u64()
+        }
+    }
+    let result = 0u32
+    for bit in 0u64..32u64 {
+        if counts[bit] > raw.len() / 2 { result |= 1u32 << bit.to_u32() }
+    }
+    result
+}

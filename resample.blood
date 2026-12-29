@@ -1,0 +1,93 @@
+namespace chromaprint
+
+priv const PI: f64 = 3.141592653589793
+priv const AUDIO_BLOCK: u64 = 32768
+
+priv struct Resampler {
+    coefficients: Vec<i16>
+    taps: u64
+    index: i64
+    fraction: i64
+    increment: i64
+}
+
+priv fn bessel(x: f64) -> f64 {
+    let sum = 1.0f64
+    let term = 1.0f64
+    let i = 1.0f64
+    let quarter_square = x * x / 4.0
+    while true {
+        term *= quarter_square / (i * i)
+        let previous = sum
+        sum += term
+        if sum == previous { return sum }
+        i += 1.0
+    }
+    sum
+}
+
+priv fn new_resampler(rate: u32) -> Resampler {
+    let coefficients = Vec.new<i16>()
+    if rate.to_u64() == SAMPLE_RATE {
+        return Resampler { coefficients: move coefficients, taps: 0, index: 0, fraction: 0, increment: 0 }
+    }
+    // Chromaprint quantizes each Kaiser-windowed sinc phase to Q15.
+    let factor = (SAMPLE_RATE.to_f64() * 0.8 / rate.to_f64()).min(1.0)
+    let taps = (16.0 / factor).ceil().to_u64()
+    let center = ((taps - 1) / 2).to_i64()
+    let kernel = Vec.filled(taps, 0.0f64)
+    for phase in 0u64..256u64 {
+        let norm = 0.0f64
+        for tap in 0u64..taps {
+            let x = PI * ((tap.to_i64() - center).to_f64() - phase.to_f64() / 256.0) * factor
+            let sinc = if x == 0.0 { 1.0 } else { x.sin() / x }
+            let window = 2.0 * x / (factor * taps.to_f64() * PI)
+            kernel[tap] = sinc * bessel(9.0 * (1.0 - window * window).max(0.0).sqrt())
+            norm += kernel[tap]
+        }
+        for value in kernel {
+            coefficients.push((value * 32768.0 / norm).round().max(-32768.0).min(32767.0).to_i16())
+        }
+    }
+    Resampler { coefficients: move coefficients, taps, index: -256 * center, fraction: 0,
+        increment: rate.to_i64() * 256 }
+}
+
+priv struct Resampled {
+    used: u64
+    samples: Vec<i16>
+}
+
+priv fn resample(mut state: Resampler, input: [i16]) -> Resampled {
+    let samples = Vec.new<i16>()
+    if input.len() == 0 { return Resampled { used: 0, samples: move samples } }
+    let rate = SAMPLE_RATE.to_i64()
+    let step = state.increment / rate
+    let remainder = state.increment % rate
+    // Upstream emits at most one fixed-size output block per flush.
+    while samples.len() < AUDIO_BLOCK {
+        let position = state.index >> 8i64
+        if position >= 0 && position.to_u64() + state.taps > input.len() { break }
+        let filter = (state.index & 255i64).to_u64() * state.taps
+        let sum = 0i64
+        for tap in 0u64..state.taps {
+            let signed = position + tap.to_i64()
+            let source = (if signed < 0 { -signed } else { signed }).to_u64() % input.len()
+            sum += input[source].to_i64() * state.coefficients[filter + tap].to_i64()
+        }
+        // The reference accumulates and rounds with signed 32-bit wrapping.
+        let value = (sum + 16384) & 0xffffffffi64
+        if value >= 0x80000000i64 { value -= 0x100000000i64 }
+        value >>= 15i64
+        samples.push((if value < -32768 { -32768 } else if value > 32767 { 32767 } else { value }).to_i16())
+        state.index += step
+        state.fraction += remainder
+        if state.fraction >= rate {
+            state.fraction -= rate
+            state.index += 1
+        }
+    }
+    let used = if state.index > 0 { (state.index >> 8i64).to_u64() } else { 0u64 }
+    if state.index >= 0 { state.index &= 255i64 }
+    Resampled { used: if used < input.len() { used } else { input.len() }, samples: move samples }
+}
