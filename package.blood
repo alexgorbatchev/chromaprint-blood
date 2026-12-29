@@ -1,4 +1,4 @@
 Package {
     name: "chromaprint"
-    deps: [Dep { name: "audio", source: .Blood, caps: [.Fs] }]
+    deps: [Dep { name: "audio", source: .Blood }]
 }
