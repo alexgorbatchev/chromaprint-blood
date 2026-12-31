@@ -4,7 +4,7 @@ Generate AcoustID-compatible fingerprints from interleaved signed 16-bit PCM, re
 
 ## Install
 
-Use Blood 0.0.26 with the published lockfile. Pin the dependency to a full commit SHA and run `blood pkg lock`.
+Use Blood 0.0.28 with the published lockfile. Pin the dependency to a full commit SHA and run `blood pkg lock`.
 
 ```blood
 deps: [
@@ -13,7 +13,7 @@ deps: [
         source: .Git { url: "https://github.com/alexgorbatchev/chromaprint-blood.git", rev: "<commit SHA>" }
     }
 ]
-grants: [Grant { via: ["chromaprint", "audio"], caps: [.Fs] }]
+grants: [Grant { via: ["chromaprint", "audio"], source: .Blood, caps: [.Fs] }]
 ```
 
 The first-party audio package declares filesystem access. Fingerprinting and matching require no filesystem, subprocess, or network operations. Consumers decode media containers before feeding PCM.
