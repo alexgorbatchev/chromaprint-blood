@@ -4,7 +4,7 @@ Generate AcoustID-compatible fingerprints from interleaved signed 16-bit PCM, re
 
 ## Install
 
-Use Blood 0.0.28 with the published lockfile. Pin the dependency to a full commit SHA and run `blood pkg lock`.
+Use Blood 0.0.30 with the published lockfile. Pin the dependency to a full commit SHA and run `blood pkg lock`.
 
 ```blood
 deps: [
